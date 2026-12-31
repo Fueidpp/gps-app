@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Road map maker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  body { margin:0; padding:12px; font-family:sans-serif; }
+  #map { height:70vh; }
+  button { font-size:18px; padding:12px; margin-top:8px; }
+</style>
+</head>
+<body>
+<p>Move and zoom until your riding area fills the map, then press the button.</p>
+<div id="map"></div>
+<button id="make">Download roads.bin</button>
+<p id="state"></p>
+<script>
+const CELL = 5000;
+
+function buildFile(ways) {
+  const cells = new Map();
+  let minR = Infinity, minC = Infinity, maxR = -Infinity, maxC = -Infinity;
+  for (const way of ways) {
+    if (!way.geometry) continue;
+    const main = /^(motorway|trunk|primary|secondary)/.test(way.tags.highway) ? 1 : 0;
+    const pts = way.geometry.map(p => [Math.round(p.lat * 1e6), Math.round(p.lon * 1e6)]);
+    for (let i = 1; i < pts.length; i++) {
+      const [a, b] = [pts[i - 1], pts[i]];
+      // split long pieces to about 200 m so none is missed near a cell edge
+      const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 1800));
+      for (let k = 0; k < n; k++) {
+        const at = t => [0, 1].map(j => Math.round(a[j] + (b[j] - a[j]) * t));
+        const p = at(k / n), q = at((k + 1) / n);
+        const r = Math.floor((p[0] + q[0]) / 2 / CELL), c = Math.floor((p[1] + q[1]) / 2 / CELL);
+        const key = r + ',' + c;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push([...p, ...q, main]);
+        minR = Math.min(minR, r); maxR = Math.max(maxR, r);
+        minC = Math.min(minC, c); maxC = Math.max(maxC, c);
+      }
+    }
+  }
+  if (!cells.size) throw new Error('No roads found here');
+  const rows = maxR - minR + 1, cols = maxC - minC + 1;
+  let total = 0;
+  cells.forEach(list => total += list.length);
+  const start = 20 + rows * cols * 8;
+  const view = new DataView(new ArrayBuffer(start + total * 20));
+  [0x31534452, minR, minC, rows, cols].forEach((v, i) => view.setInt32(i * 4, v, true));
+  let pos = start;
+  cells.forEach((list, key) => {
+    const [r, c] = key.split(',').map(Number);
+    const entry = 20 + ((r - minR) * cols + (c - minC)) * 8;
+    view.setUint32(entry, pos, true);
+    view.setUint32(entry + 4, list.length, true);
+    for (const seg of list) for (const v of seg) { view.setInt32(pos, v, true); pos += 4; }
+  });
+  return view.buffer;
+}
+
+const map = L.map('map').setView([20.59, 78.96], 5);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+map.locate({ setView: true, maxZoom: 13 });
+
+const state = document.getElementById('state');
+const button = document.getElementById('make');
+button.onclick = async () => {
+  const b = map.getBounds();
+  if (b.getNorth() - b.getSouth() > 0.2 || b.getEast() - b.getWest() > 0.3) {
+    state.textContent = 'Area is too big. Zoom in a bit more.';
+    return;
+  }
+  button.disabled = true;
+  state.textContent = 'Getting roads, please wait...';
+  try {
+    const query = `[out:json][timeout:90];way["highway"]["highway"!~"proposed|construction"]` +
+      `(${b.getSouth()},${b.getWest()},${b.getNorth()},${b.getEast()});out geom;`;
+    const reply = await fetch('https://overpass-api.de/api/interpreter',
+      { method: 'POST', body: new URLSearchParams({ data: query }) });
+    if (!reply.ok) throw new Error('Server busy (' + reply.status + '), try again in a minute');
+    const file = buildFile((await reply.json()).elements);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([file]));
+    link.download = 'roads.bin';
+    link.click();
+    state.textContent = `Done: ${(file.byteLength / 1024).toFixed(0)} KB. Copy roads.bin to the SD card.`;
+  } catch (e) {
+    state.textContent = 'Failed: ' + e.message;
+  }
+  button.disabled = false;
+};
+</script>
+</body>
+</html>
